@@ -153,9 +153,16 @@ def on_batch(state, batch):
         if kind == "CreateEvent":
             tape = tapes.get(mint)
             if tape is None:
-                tapes[mint] = Tape(e["slot"])
+                tape = Tape(e["slot"])
+                tapes[mint] = tape
             elif tape.created_slot is None:
                 tape.created_slot = e["slot"]
+            # First seen price is the creation price: the mint is first seen
+            # at its CreateEvent, and the +6%..+60% rise gate is measured
+            # from there (a first-trade base enters mid-spike instead).
+            if tape.first_price is None:
+                tape.first_price = price_of(int(e["virtual_quote_reserves"]),
+                                            int(e["virtual_token_reserves"]))
         elif kind == "TradeEvent":
             tape = tapes.get(mint)
             if tape is None:
