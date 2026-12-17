@@ -8,9 +8,12 @@ Strategy, in short:
     first seen, with >=4 trades and strong buy flow over the last 25 trades
     (>=5 buys of >=0.15 SOL, buy volume >=4x sell volume).
   * Size 0.40 SOL per entry, capped at 1% of the mint's real reserves.
-  * While a position is up >=+10% and flow stays buy-dominated, add the same
-    size every batch (pyramid). While it is up >=+30%, bank 10% of the tokens
-    every batch.
+  * While a position is up >=+10% and flow stays buy-dominated, add every
+    batch (pyramid), with the add size scaling up with PnL (up to 4x the
+    0.40 SOL target, still capped at 1% of the mint's real reserves).
+    Banking 10% of the tokens while up >=+30% never blocks an add: only a
+    pending FULL exit blocks adding, a pending partial bank does not, so a
+    fast riser is bought and banked in the same batch.
   * Exits: stop loss -8%, trailing stop armed at +25% with a 12-point
     giveback, stale exit after 8,000 slots while up less than +40%.
   * One entry per mint, at most 5 new entries per batch, no new entries after
@@ -132,13 +135,21 @@ def on_batch(state, batch):
     orders = []
 
     # Pending orders by mint/side, so we never double-send on one mint.
+    # `exiting` marks mints with a pending FULL exit: only those block an
+    # add. A pending partial bank must NOT block adds, or a fast riser is
+    # never pyramided (the bank fires every batch while up >= +30%).
     pending_buy = set()
     pending_sell = set()
+    exiting = set()
     for po in state.pending.values():
         if po.order["side"] == "buy":
             pending_buy.add(po.order["mint"])
         else:
             pending_sell.add(po.order["mint"])
+            pos0 = state.positions.get(po.order["mint"])
+            if (pos0 is not None and "token_amount" in po.order
+                    and int(po.order["token_amount"]) >= int(pos0.token_amount)):
+                exiting.add(po.order["mint"])
 
     # Latest reserves per mint from this batch's marks (else the curve's).
     marks = {}
@@ -217,6 +228,7 @@ def on_batch(state, batch):
             orders.append({"side": "sell", "mint": mint, "token_amount": tokens,
                            "max_slippage_bps": SELL_SLIPPAGE_BPS})
             pending_sell.add(mint)
+            exiting.add(mint)
             continue
 
         # Partial bank: sell 10% of the tokens while up >= +30%.
@@ -228,11 +240,13 @@ def on_batch(state, batch):
                 pending_sell.add(mint)
 
     # --- 2. Pyramid adds ----------------------------------------------------
+    # A pending partial bank does NOT block an add; only a pending full exit
+    # (or a pending buy) does, so adds fire on the same batch as a bank.
     free = state.free_cash_lamports()
     for mint, h in list(held.items()):
         if len(orders) >= cap_orders:
             break
-        if mint in pending_buy or mint in pending_sell:
+        if mint in pending_buy or mint in exiting:
             continue
         pos = state.positions.get(mint)
         curve = state.curves.get(mint)
@@ -255,7 +269,12 @@ def on_batch(state, batch):
         _big, buy_vol, sell_vol = tape.flow()
         if buy_vol <= sell_vol:
             continue
-        amount = min(TARGET_SOL_LAMPORTS, state.max_buy_lamports(mint))
+        # Scale the add up with the winner: 1x at +10%, 2x at +100%,
+        # up to 4x, still capped at 1% of real reserves (which itself
+        # grows as the mint's reserves grow).
+        add_mult = 1.0 + min(max(pnl, 0.0), 3.0)
+        amount = min(int(TARGET_SOL_LAMPORTS * add_mult),
+                     state.max_buy_lamports(mint))
         if amount > free - tx_fee:
             amount = free - tx_fee
         if amount < MIN_BUY_LAMPORTS:
