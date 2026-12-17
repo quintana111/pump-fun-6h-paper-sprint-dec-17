@@ -8,18 +8,11 @@ Strategy, in short:
     first seen, with >=4 trades and strong buy flow over the last 25 trades
     (>=5 buys of >=0.15 SOL, buy volume >=4x sell volume).
   * Size 0.40 SOL per entry, capped at 1% of the mint's real reserves.
-  * While a position is up >=+10% and flow stays buy-dominated, add the
-    fixed 0.40 SOL target every batch (pyramid), still capped at 1% of the
-    mint's real reserves. Banking 10% of the tokens while up >=+30% never
-    blocks an add: only a pending FULL exit blocks adding, a pending
-    partial bank does not, so a fast riser is bought and banked in the
-    same batch.
-  * Exits: stop loss -8%, price-based trailing stop (armed once the price
-    is +25% above entry, exit on a 10% pullback from the peak price — the
-    price peak, not the position value, so pyramid adds cannot dilute the
-    stop), stale exit after 8,000 slots while up less than +40%.
-  * A stop-loss exit frees the mint for re-entry (the one-entry rule only
-    bars re-entering a mint that is still held or exited in profit).
+  * While a position is up >=+10% and flow stays buy-dominated, add the same
+    size every batch (pyramid). While it is up >=+30%, bank 10% of the tokens
+    every batch.
+  * Exits: stop loss -8%, trailing stop armed at +25% with a 12-point
+    giveback, stale exit after 8,000 slots while up less than +40%.
   * One entry per mint, at most 5 new entries per batch, no new entries after
     first slot + 90,000. Deterministic: no clock, no randomness, no network.
 """
@@ -53,13 +46,13 @@ BANK_AT_PNL = 0.30
 BANK_FRACTION_NUM = 1
 BANK_FRACTION_DEN = 10
 STOP_LOSS = -0.08
-TRAIL_ARM = 0.25          # price must be +25% above entry before trailing arms
-TRAIL_PULLBACK = 0.10     # exit on a 10% pullback from the peak PRICE
+TRAIL_ARM = 0.25
+TRAIL_GIVEBACK = 0.12
 STALE_SLOTS = 8_000
 STALE_MAX_PNL = 0.40
 
 CURVE_FEE = 0.0125
-BUY_SLIPPAGE_BPS = 800
+BUY_SLIPPAGE_BPS = 500
 SELL_SLIPPAGE_BPS = 10_000
 
 
@@ -100,15 +93,12 @@ class Tape:
 class Held:
     """Per-position state the harness does not keep for us."""
 
-    __slots__ = ("opened_slot", "peak_value_sol", "invested_lamports",
-                 "entry_price", "peak_price")
+    __slots__ = ("opened_slot", "peak_value_sol", "invested_lamports")
 
-    def __init__(self, opened_slot, invested_lamports, entry_price=0.0):
+    def __init__(self, opened_slot, invested_lamports):
         self.opened_slot = opened_slot
         self.peak_value_sol = 0.0
         self.invested_lamports = invested_lamports
-        self.entry_price = entry_price
-        self.peak_price = entry_price
 
 
 tapes = {}          # mint -> Tape, insertion order
@@ -142,21 +132,13 @@ def on_batch(state, batch):
     orders = []
 
     # Pending orders by mint/side, so we never double-send on one mint.
-    # `exiting` marks mints with a pending FULL exit: only those block an
-    # add. A pending partial bank must NOT block adds, or a fast riser is
-    # never pyramided (the bank fires every batch while up >= +30%).
     pending_buy = set()
     pending_sell = set()
-    exiting = set()
     for po in state.pending.values():
         if po.order["side"] == "buy":
             pending_buy.add(po.order["mint"])
         else:
             pending_sell.add(po.order["mint"])
-            pos0 = state.positions.get(po.order["mint"])
-            if (pos0 is not None and "token_amount" in po.order
-                    and int(po.order["token_amount"]) >= int(pos0.token_amount)):
-                exiting.add(po.order["mint"])
 
     # Latest reserves per mint from this batch's marks (else the curve's).
     marks = {}
@@ -221,22 +203,13 @@ def on_batch(state, batch):
         pnl = value / cost_sol - 1.0
         if value > h.peak_value_sol:
             h.peak_value_sol = value
-        price = price_of(vq, vt)
-        if price > h.peak_price:
-            h.peak_price = price
+        peak_pnl = h.peak_value_sol / cost_sol - 1.0
 
-        # Full exits first: stop loss, price trailing stop, stale.
-        # The trailing stop is on PRICE, not position value: pyramid adds
-        # raise both tokens and cost, so a value-based peak keeps being
-        # reset by the adds and the stop fires far too late (graded: a
-        # winner ridden into a -1.6 SOL loss). Price cannot be diluted.
+        # Full exits first: stop loss, trailing stop, stale.
         exit_now = False
-        stopped_out = False
         if pnl <= STOP_LOSS:
             exit_now = True
-            stopped_out = True
-        elif (h.entry_price > 0 and h.peak_price >= h.entry_price * (1.0 + TRAIL_ARM)
-                and price <= h.peak_price * (1.0 - TRAIL_PULLBACK)):
+        elif peak_pnl >= TRAIL_ARM and pnl <= peak_pnl - TRAIL_GIVEBACK:
             exit_now = True
         elif now - h.opened_slot > STALE_SLOTS and pnl < STALE_MAX_PNL:
             exit_now = True
@@ -244,11 +217,6 @@ def on_batch(state, batch):
             orders.append({"side": "sell", "mint": mint, "token_amount": tokens,
                            "max_slippage_bps": SELL_SLIPPAGE_BPS})
             pending_sell.add(mint)
-            exiting.add(mint)
-            if stopped_out:
-                # A stop-out frees the mint: it may have been entered too
-                # early, and a later, better-confirmed entry is allowed.
-                entered.discard(mint)
             continue
 
         # Partial bank: sell 10% of the tokens while up >= +30%.
@@ -260,13 +228,11 @@ def on_batch(state, batch):
                 pending_sell.add(mint)
 
     # --- 2. Pyramid adds ----------------------------------------------------
-    # A pending partial bank does NOT block an add; only a pending full exit
-    # (or a pending buy) does, so adds fire on the same batch as a bank.
     free = state.free_cash_lamports()
     for mint, h in list(held.items()):
         if len(orders) >= cap_orders:
             break
-        if mint in pending_buy or mint in exiting:
+        if mint in pending_buy or mint in pending_sell:
             continue
         pos = state.positions.get(mint)
         curve = state.curves.get(mint)
@@ -289,10 +255,6 @@ def on_batch(state, batch):
         _big, buy_vol, sell_vol = tape.flow()
         if buy_vol <= sell_vol:
             continue
-        # Fixed target size, capped at 1% of real reserves (which grows as
-        # the mint's reserves grow). No PnL multiplier: scaling adds up was
-        # graded far worse (-3.04 SOL) — it piles size into a position whose
-        # value-based stop is diluted by the adds themselves.
         amount = min(TARGET_SOL_LAMPORTS, state.max_buy_lamports(mint))
         if amount > free - tx_fee:
             amount = free - tx_fee
@@ -355,7 +317,7 @@ def on_batch(state, batch):
             slots_left -= 1
             new_entries += 1
             entered.add(mint)
-            held[mint] = Held(now, amount, price)
+            held[mint] = Held(now, amount)
 
     return orders
 
