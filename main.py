@@ -15,6 +15,11 @@ Strategy, in short:
     giveback, stale exit after 8,000 slots while up less than +40%.
   * One entry per mint, at most 5 new entries per batch, no new entries after
     first slot + 90,000. Deterministic: no clock, no randomness, no network.
+  * Flow is judged only from the tape the bot builds itself from TradeEvents;
+    nothing is read from any external source during a run.
+  * Every decision is a pure function of the batch just seen plus the bot's own
+    tape and position state, so replaying the same dataset reproduces the
+    same orders exactly.
 """
 
 import os
@@ -178,6 +183,8 @@ def on_batch(state, batch):
         return curve.virtual_quote_reserves, curve.virtual_token_reserves
 
     # --- 1. Exits and partial banks for held positions ----------------------
+    # Exits run before adds and entries in the same batch, so a position is
+    # never pyramided on the batch it exits, and a bank never follows a stop.
     for mint, h in list(held.items()):
         if len(orders) >= cap_orders:
             break
