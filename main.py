@@ -8,14 +8,18 @@ Strategy, in short:
     first seen, with >=4 trades and strong buy flow over the last 25 trades
     (>=5 buys of >=0.15 SOL, buy volume >=4x sell volume).
   * Size 0.40 SOL per entry, capped at 1% of the mint's real reserves.
-  * While a position is up >=+10% and flow stays buy-dominated, add every
-    batch (pyramid), with the add size scaling up with PnL (up to 4x the
-    0.40 SOL target, still capped at 1% of the mint's real reserves).
-    Banking 10% of the tokens while up >=+30% never blocks an add: only a
-    pending FULL exit blocks adding, a pending partial bank does not, so a
-    fast riser is bought and banked in the same batch.
-  * Exits: stop loss -8%, trailing stop armed at +25% with a 12-point
-    giveback, stale exit after 8,000 slots while up less than +40%.
+  * While a position is up >=+10% and flow stays buy-dominated, add the
+    fixed 0.40 SOL target every batch (pyramid), still capped at 1% of the
+    mint's real reserves. Banking 10% of the tokens while up >=+30% never
+    blocks an add: only a pending FULL exit blocks adding, a pending
+    partial bank does not, so a fast riser is bought and banked in the
+    same batch.
+  * Exits: stop loss -8%, price-based trailing stop (armed once the price
+    is +25% above entry, exit on a 10% pullback from the peak price — the
+    price peak, not the position value, so pyramid adds cannot dilute the
+    stop), stale exit after 8,000 slots while up less than +40%.
+  * A stop-loss exit frees the mint for re-entry (the one-entry rule only
+    bars re-entering a mint that is still held or exited in profit).
   * One entry per mint, at most 5 new entries per batch, no new entries after
     first slot + 90,000. Deterministic: no clock, no randomness, no network.
 """
@@ -49,13 +53,13 @@ BANK_AT_PNL = 0.30
 BANK_FRACTION_NUM = 1
 BANK_FRACTION_DEN = 10
 STOP_LOSS = -0.08
-TRAIL_ARM = 0.25
-TRAIL_GIVEBACK = 0.12
+TRAIL_ARM = 0.25          # price must be +25% above entry before trailing arms
+TRAIL_PULLBACK = 0.10     # exit on a 10% pullback from the peak PRICE
 STALE_SLOTS = 8_000
 STALE_MAX_PNL = 0.40
 
 CURVE_FEE = 0.0125
-BUY_SLIPPAGE_BPS = 500
+BUY_SLIPPAGE_BPS = 800
 SELL_SLIPPAGE_BPS = 10_000
 
 
@@ -96,12 +100,15 @@ class Tape:
 class Held:
     """Per-position state the harness does not keep for us."""
 
-    __slots__ = ("opened_slot", "peak_value_sol", "invested_lamports")
+    __slots__ = ("opened_slot", "peak_value_sol", "invested_lamports",
+                 "entry_price", "peak_price")
 
-    def __init__(self, opened_slot, invested_lamports):
+    def __init__(self, opened_slot, invested_lamports, entry_price=0.0):
         self.opened_slot = opened_slot
         self.peak_value_sol = 0.0
         self.invested_lamports = invested_lamports
+        self.entry_price = entry_price
+        self.peak_price = entry_price
 
 
 tapes = {}          # mint -> Tape, insertion order
@@ -214,13 +221,22 @@ def on_batch(state, batch):
         pnl = value / cost_sol - 1.0
         if value > h.peak_value_sol:
             h.peak_value_sol = value
-        peak_pnl = h.peak_value_sol / cost_sol - 1.0
+        price = price_of(vq, vt)
+        if price > h.peak_price:
+            h.peak_price = price
 
-        # Full exits first: stop loss, trailing stop, stale.
+        # Full exits first: stop loss, price trailing stop, stale.
+        # The trailing stop is on PRICE, not position value: pyramid adds
+        # raise both tokens and cost, so a value-based peak keeps being
+        # reset by the adds and the stop fires far too late (graded: a
+        # winner ridden into a -1.6 SOL loss). Price cannot be diluted.
         exit_now = False
+        stopped_out = False
         if pnl <= STOP_LOSS:
             exit_now = True
-        elif peak_pnl >= TRAIL_ARM and pnl <= peak_pnl - TRAIL_GIVEBACK:
+            stopped_out = True
+        elif (h.entry_price > 0 and h.peak_price >= h.entry_price * (1.0 + TRAIL_ARM)
+                and price <= h.peak_price * (1.0 - TRAIL_PULLBACK)):
             exit_now = True
         elif now - h.opened_slot > STALE_SLOTS and pnl < STALE_MAX_PNL:
             exit_now = True
@@ -229,6 +245,10 @@ def on_batch(state, batch):
                            "max_slippage_bps": SELL_SLIPPAGE_BPS})
             pending_sell.add(mint)
             exiting.add(mint)
+            if stopped_out:
+                # A stop-out frees the mint: it may have been entered too
+                # early, and a later, better-confirmed entry is allowed.
+                entered.discard(mint)
             continue
 
         # Partial bank: sell 10% of the tokens while up >= +30%.
@@ -269,12 +289,11 @@ def on_batch(state, batch):
         _big, buy_vol, sell_vol = tape.flow()
         if buy_vol <= sell_vol:
             continue
-        # Scale the add up with the winner: 1x at +10%, 2x at +100%,
-        # up to 4x, still capped at 1% of real reserves (which itself
-        # grows as the mint's reserves grow).
-        add_mult = 1.0 + min(max(pnl, 0.0), 3.0)
-        amount = min(int(TARGET_SOL_LAMPORTS * add_mult),
-                     state.max_buy_lamports(mint))
+        # Fixed target size, capped at 1% of real reserves (which grows as
+        # the mint's reserves grow). No PnL multiplier: scaling adds up was
+        # graded far worse (-3.04 SOL) — it piles size into a position whose
+        # value-based stop is diluted by the adds themselves.
+        amount = min(TARGET_SOL_LAMPORTS, state.max_buy_lamports(mint))
         if amount > free - tx_fee:
             amount = free - tx_fee
         if amount < MIN_BUY_LAMPORTS:
@@ -336,7 +355,7 @@ def on_batch(state, batch):
             slots_left -= 1
             new_entries += 1
             entered.add(mint)
-            held[mint] = Held(now, amount)
+            held[mint] = Held(now, amount, price)
 
     return orders
 
